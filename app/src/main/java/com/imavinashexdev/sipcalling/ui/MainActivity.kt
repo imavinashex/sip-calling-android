@@ -660,7 +660,11 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 SipManager.activeCallData.collectLatest { callData ->
-                    if (callData != null && callData.state != VoipCallState.Terminated && callData.state != VoipCallState.IncomingReceived) {
+                    if (callData != null &&
+                        callData.state != VoipCallState.Terminated &&
+                        callData.state != VoipCallState.Ending &&
+                        callData.state != VoipCallState.IncomingReceived
+                    ) {
                         // Open CallActivity if active call is in progress
                         val callIntent = Intent(this@MainActivity, CallActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP

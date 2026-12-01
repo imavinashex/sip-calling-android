@@ -42,27 +42,45 @@ class SipForegroundService : Service() {
             }
 
             ACTION_START_CALL -> {
+                cancelIncomingCallNotification(this)
                 val notification = buildCallNotification(caller)
                 startForegroundCompat(NOTIFICATION_ID, notification)
             }
 
             ACTION_STOP_CALL -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                cancelIncomingCallNotification(this)
+                if (SipManager.isAccountRegistered()) {
+                    val notification = buildRegistrationNotification(SipManager.getRegisteredIdentity())
+                    startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification)
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
 
             ACTION_ACCEPT_CALL -> {
-                SipManager.acceptCall()
-                val notification = buildCallNotification("Active SIP Call")
-                startForegroundCompat(NOTIFICATION_ID, notification)
+                cancelIncomingCallNotification(this)
+                val accepted = SipManager.acceptCall()
+                if (accepted) {
+                    val notification = buildCallNotification("Active SIP Call")
+                    startForegroundCompat(NOTIFICATION_ID, notification)
+                    val callIntent = Intent(this, CallActivity::class.java).apply {
+                        this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    }
+                    startActivity(callIntent)
+                }
             }
 
             ACTION_TERMINATE -> {
+                cancelIncomingCallNotification(this)
                 SipManager.terminateCall()
-                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                notificationManager?.cancel(INCOMING_NOTIFICATION_ID)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                if (SipManager.isAccountRegistered()) {
+                    val notification = buildRegistrationNotification(SipManager.getRegisteredIdentity())
+                    startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification)
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
 
@@ -298,6 +316,11 @@ class SipForegroundService : Service() {
                 .build()
 
             notificationManager?.notify(INCOMING_NOTIFICATION_ID, notification)
+        }
+
+        fun cancelIncomingCallNotification(context: Context) {
+            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            notificationManager?.cancel(INCOMING_NOTIFICATION_ID)
         }
     }
 }

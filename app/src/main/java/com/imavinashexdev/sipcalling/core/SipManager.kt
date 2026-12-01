@@ -246,6 +246,15 @@ object SipManager {
         _registrationState.value = RegistrationStatus.Unregistered
     }
 
+    fun isAccountRegistered(): Boolean {
+        return _registrationState.value is RegistrationStatus.Registered
+    }
+
+    fun getRegisteredIdentity(): String {
+        val state = _registrationState.value
+        return if (state is RegistrationStatus.Registered) state.identity else "Registered"
+    }
+
     /**
      * Initiates an outgoing audio VoIP call.
      */
@@ -253,6 +262,17 @@ object SipManager {
         val c = core ?: return false
         val rawDest = destination.trim()
         if (rawDest.isEmpty()) return false
+
+        // Clear any lingering/zombie calls if UI considers no call active
+        val uiState = _activeCallData.value?.state
+        if (c.callsNb > 0 && (uiState == null || uiState == VoipCallState.Terminated || uiState == VoipCallState.Ending)) {
+            try {
+                Log.w(TAG, "Clearing ${c.callsNb} lingering call(s) before initiating new call")
+                c.terminateAllCalls()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to clear lingering calls", e)
+            }
+        }
 
         val cleanDest = PhoneNumberNormalizer.normalize(rawDest)
 
@@ -310,8 +330,12 @@ object SipManager {
      */
     fun acceptCall(): Boolean {
         silenceInternalRinging()
-        appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
+        appContext?.let {
+            SoundManager.stopRingtoneAndVibration(it)
+            SipForegroundService.cancelIncomingCallNotification(it)
+        }
         val c = core ?: return false
+        try { c.enterForeground() } catch (_: Exception) {}
         val call = activeCall ?: c.currentCall ?: c.calls.firstOrNull() ?: return false
         try { call.core.stopRinging() } catch (_: Exception) {}
         try {
@@ -334,20 +358,31 @@ object SipManager {
     }
 
     /**
-     * Terminates or declines the current active/incoming call.
+     * Terminates or declines all active/incoming calls.
      */
     fun terminateCall() {
         silenceInternalRinging()
-        appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
+        appContext?.let {
+            SoundManager.stopRingtoneAndVibration(it)
+            SipForegroundService.cancelIncomingCallNotification(it)
+        }
         val c = core ?: return
         val call = activeCall ?: c.currentCall ?: c.calls.firstOrNull()
         try { call?.core?.stopRinging() } catch (_: Exception) {}
         try {
-            call?.terminate()
+            if (c.callsNb > 0) {
+                c.terminateAllCalls()
+            } else {
+                call?.terminate()
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error terminating call", e)
+            try {
+                call?.terminate()
+            } catch (_: Exception) {}
         }
         activeCall = null
+        resetAudioRouting()
         stopForegroundService()
     }
 
@@ -492,6 +527,7 @@ object SipManager {
             Call.State.IncomingReceived, Call.State.IncomingEarlyMedia -> {
                 silenceInternalRinging()
                 try { call.core.stopRinging() } catch (_: Exception) {}
+                try { core?.enterForeground() } catch (_: Exception) {}
                 trackingCallType = CallType.INCOMING
                 trackingPhoneNumber = callerInfo.number
                 trackingDisplayName = callerInfo.name
@@ -506,14 +542,26 @@ object SipManager {
                 )
                 _activeCallData.value = data
 
-                // Launch Incoming Call Activity directly (Clean single incoming call UI, exactly as in v1.0.5)
                 appContext?.let { ctx ->
-                    val intent = Intent(ctx, IncomingCallActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        putExtra("CALLER_NAME", remoteDisplayName)
-                        putExtra("CALLER_URI", remoteAddress)
+                    // Start ringtone immediately so even if OS shows heads-up notification in background, phone rings
+                    if (state == Call.State.IncomingReceived) {
+                        SoundManager.startRingtoneAndVibration(ctx)
                     }
-                    ctx.startActivity(intent)
+
+                    // Show silent high-priority fullScreenIntent notification so incoming call wakes lockscreen & works from background
+                    SipForegroundService.showIncomingCallNotification(ctx, remoteDisplayName, remoteAddress)
+
+                    // Also launch IncomingCallActivity directly when app is in foreground
+                    try {
+                        val intent = Intent(ctx, IncomingCallActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            putExtra("CALLER_NAME", remoteDisplayName)
+                            putExtra("CALLER_URI", remoteAddress)
+                        }
+                        ctx.startActivity(intent)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Direct activity launch blocked in background; relying on fullScreenIntent notification", e)
+                    }
                 }
 
                 scope.launch {
@@ -548,7 +596,10 @@ object SipManager {
 
             Call.State.Connected, Call.State.StreamsRunning -> {
                 silenceInternalRinging()
-                appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
+                appContext?.let {
+                    SoundManager.stopRingtoneAndVibration(it)
+                    SipForegroundService.cancelIncomingCallNotification(it)
+                }
                 try { call.core.stopRinging() } catch (_: Exception) {}
                 core?.isMicEnabled = true
                 trackingCallConnected = true
@@ -586,9 +637,14 @@ object SipManager {
             }
 
             Call.State.End, Call.State.Released, Call.State.Error -> {
-                activeCall = null
+                if (activeCall == call || (core?.callsNb ?: 0) == 0) {
+                    activeCall = null
+                }
                 silenceInternalRinging()
-                appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
+                appContext?.let {
+                    SoundManager.stopRingtoneAndVibration(it)
+                    SipForegroundService.cancelIncomingCallNotification(it)
+                }
                 try { call.core.stopRinging() } catch (_: Exception) {}
                 stopCallTimer()
                 resetAudioRouting()
@@ -615,7 +671,9 @@ object SipManager {
                 )
                 scope.launch {
                     delay(1200)
-                    _activeCallData.value = null
+                    if (_activeCallData.value?.state == VoipCallState.Terminated) {
+                        _activeCallData.value = null
+                    }
                 }
                 stopForegroundService()
             }

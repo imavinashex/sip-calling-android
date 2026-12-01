@@ -56,7 +56,11 @@ object SoundManager {
     }
 
     @Synchronized
+    fun isRinging(): Boolean = ringtone?.isPlaying == true
+
+    @Synchronized
     fun startRingtoneAndVibration(context: Context) {
+        if (ringtone?.isPlaying == true) return
         stopRingtoneAndVibration(context)
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
