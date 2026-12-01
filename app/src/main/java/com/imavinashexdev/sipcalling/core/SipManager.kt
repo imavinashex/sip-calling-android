@@ -44,6 +44,7 @@ object SipManager {
 
     private var currentAccount: SipAccount? = null
     private var isSpeakerphoneOn = false
+    private var activeCall: Call? = null
 
     // Call history tracking
     private var trackingCallType: CallType = CallType.OUTGOING
@@ -65,15 +66,18 @@ object SipManager {
                 RegistrationState.Ok -> {
                     val identity = account.params.identityAddress?.asStringUriOnly() ?: "Registered"
                     _registrationState.value = RegistrationStatus.Registered(identity)
+                    startRegistrationService(identity)
                 }
                 RegistrationState.Progress, RegistrationState.Refreshing -> {
                     _registrationState.value = RegistrationStatus.Registering
                 }
                 RegistrationState.Failed -> {
                     _registrationState.value = RegistrationStatus.Failed(message.ifEmpty { "Registration error" })
+                    stopForegroundService()
                 }
                 RegistrationState.Cleared, RegistrationState.None -> {
                     _registrationState.value = RegistrationStatus.Unregistered
+                    stopForegroundService()
                 }
             }
         }
@@ -85,6 +89,10 @@ object SipManager {
             message: String
         ) {
             Log.d(TAG, "Call state changed: $state ($message)")
+            if (state == Call.State.IncomingReceived || state == Call.State.IncomingEarlyMedia) {
+                try { c.stopRinging() } catch (_: Exception) {}
+                try { call.core.stopRinging() } catch (_: Exception) {}
+            }
             handleCallStateChange(call, state, message)
         }
     }
@@ -106,8 +114,16 @@ object SipManager {
             // Set media codecs and audio settings
             createdCore.setEchoCancellationEnabled(true)
 
-            // Disable Linphone's internal ringtone so it doesn't overlap with device ringtone
+            // Disable Linphone's internal ringtone and native ringing completely so it never overlaps with device ringtone
             createdCore.ring = null
+            createdCore.isNativeRingingEnabled = false
+            createdCore.ringDuringIncomingEarlyMedia = false
+            try {
+                createdCore.isVibrationOnIncomingCallEnabled = false
+            } catch (_: Throwable) {}
+            createdCore.config.setInt("sound", "disable_ringing", 1)
+            createdCore.config.setString("sound", "ring", "")
+            createdCore.config.setInt("sound", "vibrate_on_incoming_call", 0)
 
             // CRITICAL FOR INCOMING CALLS: Bind listening ports!
             // Default on Android SDK is DONTBIND (-2) which rejects all unsolicited incoming SIP packets.
@@ -124,6 +140,18 @@ object SipManager {
 
             createdCore.start()
             core = createdCore
+
+            // Re-enforce silencing Linphone's internal ringtone & native ringing AFTER start()
+            createdCore.ring = null
+            createdCore.isNativeRingingEnabled = false
+            createdCore.ringDuringIncomingEarlyMedia = false
+            createdCore.config.setInt("sound", "disable_ringing", 1)
+            createdCore.config.setString("sound", "ring", "")
+            try {
+                createdCore.isVibrationOnIncomingCallEnabled = false
+            } catch (_: Throwable) {}
+            createdCore.config.setInt("sound", "vibrate_on_incoming_call", 0)
+            try { createdCore.stopRinging() } catch (_: Exception) {}
             Log.i(TAG, "Liblinphone Core initialized with listening sockets, version: ${createdCore.version}")
 
             // Auto-register if saved account exists
@@ -254,6 +282,7 @@ object SipManager {
 
             val call = c.inviteAddressWithParams(address, params)
             if (call != null) {
+                activeCall = call
                 Log.i(TAG, "Outgoing call initiated to: ${address.asStringUriOnly()}")
                 startForegroundService(address.asStringUriOnly())
                 return true
@@ -265,20 +294,41 @@ object SipManager {
     }
 
     /**
+     * Silences Linphone internal ringtone and native ringer immediately.
+     */
+    fun silenceInternalRinging() {
+        try {
+            val c = core ?: return
+            c.ring = null
+            c.isNativeRingingEnabled = false
+            c.stopRinging()
+        } catch (_: Exception) {}
+    }
+
+    /**
      * Accepts the currently incoming call.
      */
     fun acceptCall(): Boolean {
+        silenceInternalRinging()
         appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
         val c = core ?: return false
-        try { c.stopRinging() } catch (_: Exception) {}
-        val call = c.currentCall ?: c.calls.firstOrNull() ?: return false
+        val call = activeCall ?: c.currentCall ?: c.calls.firstOrNull() ?: return false
+        try { call.core.stopRinging() } catch (_: Exception) {}
         try {
             c.isMicEnabled = true
-            call.accept()
-            Log.i(TAG, "Incoming call accepted")
+            val params = c.createCallParams(call)
+            params?.setAudioEnabled(true)
+            val result = if (params != null) call.acceptWithParams(params) else call.accept()
+            Log.i(TAG, "Incoming call accepted with result: $result")
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to accept call", e)
+            try {
+                call.accept()
+                return true
+            } catch (ex: Exception) {
+                Log.e(TAG, "Fallback accept failed", ex)
+            }
         }
         return false
     }
@@ -287,15 +337,17 @@ object SipManager {
      * Terminates or declines the current active/incoming call.
      */
     fun terminateCall() {
+        silenceInternalRinging()
         appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
         val c = core ?: return
-        try { c.stopRinging() } catch (_: Exception) {}
-        val call = c.currentCall ?: c.calls.firstOrNull()
+        val call = activeCall ?: c.currentCall ?: c.calls.firstOrNull()
+        try { call?.core?.stopRinging() } catch (_: Exception) {}
         try {
             call?.terminate()
         } catch (e: Exception) {
             Log.e(TAG, "Error terminating call", e)
         }
+        activeCall = null
         stopForegroundService()
     }
 
@@ -430,13 +482,16 @@ object SipManager {
         val rawRemoteAddress = call.remoteAddress.asStringUriOnly()
         val rawDisplayName = call.remoteAddress.displayName?.ifEmpty { null }
         Log.d(TAG, "Call state changed: $state, remote: $rawRemoteAddress, message: $message")
+        activeCall = call
 
         val callerInfo = CallerIdResolver.resolve(rawRemoteAddress, rawDisplayName)
         val remoteDisplayName = callerInfo.name
         val remoteAddress = callerInfo.number
 
         when (state) {
-            Call.State.IncomingReceived -> {
+            Call.State.IncomingReceived, Call.State.IncomingEarlyMedia -> {
+                silenceInternalRinging()
+                try { call.core.stopRinging() } catch (_: Exception) {}
                 trackingCallType = CallType.INCOMING
                 trackingPhoneNumber = callerInfo.number
                 trackingDisplayName = callerInfo.name
@@ -492,6 +547,9 @@ object SipManager {
             }
 
             Call.State.Connected, Call.State.StreamsRunning -> {
+                silenceInternalRinging()
+                appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
+                try { call.core.stopRinging() } catch (_: Exception) {}
                 core?.isMicEnabled = true
                 trackingCallConnected = true
                 val codec = call.currentParams.usedAudioPayloadType?.mimeType ?: "Opus"
@@ -528,8 +586,10 @@ object SipManager {
             }
 
             Call.State.End, Call.State.Released, Call.State.Error -> {
+                activeCall = null
+                silenceInternalRinging()
                 appContext?.let { SoundManager.stopRingtoneAndVibration(it) }
-                try { core?.stopRinging() } catch (_: Exception) {}
+                try { call.core.stopRinging() } catch (_: Exception) {}
                 stopCallTimer()
                 resetAudioRouting()
 
@@ -581,6 +641,19 @@ object SipManager {
     private fun stopCallTimer() {
         callDurationJob?.cancel()
         callDurationJob = null
+    }
+
+    private fun startRegistrationService(identity: String) {
+        val ctx = appContext ?: return
+        val serviceIntent = Intent(ctx, SipForegroundService::class.java).apply {
+            action = SipForegroundService.ACTION_START_REGISTRATION
+            putExtra(SipForegroundService.EXTRA_IDENTITY, identity)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ctx.startForegroundService(serviceIntent)
+        } else {
+            ctx.startService(serviceIntent)
+        }
     }
 
     private fun startForegroundService(callerText: String) {

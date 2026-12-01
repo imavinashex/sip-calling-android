@@ -90,6 +90,13 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        val vName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (_: Exception) { "" }
+        if (!vName.isNullOrEmpty()) {
+            binding.tvAppTitle.text = "${getString(R.string.app_name)} v$vName"
+        }
+
         checkPermissions()
         setupDialpad()
         setupActions()

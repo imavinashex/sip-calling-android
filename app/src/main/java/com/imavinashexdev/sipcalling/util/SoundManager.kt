@@ -7,8 +7,6 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.os.Build
-import android.os.CombinedVibration
-import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
@@ -17,7 +15,6 @@ object SoundManager {
     private const val TAG = "SoundManager"
     private var ringtone: Ringtone? = null
     private var toneGenerator: ToneGenerator? = null
-    private var isVibrating = false
 
     private val toneExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
@@ -65,7 +62,7 @@ object SoundManager {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
 
-            // 1. Play default Android system ringtone if ringer is normal
+            // Play default Android system ringtone only if ringer is normal (not silent/vibrate)
             if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
                 val uri = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_RINGTONE)
                     ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -83,26 +80,7 @@ object SoundManager {
                     play()
                 }
             }
-
-            // 2. Vibrate only if phone is not on silent
-            if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
-                val pattern = longArrayOf(0, 1000, 1000)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val vibratorManager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                    val effect = VibrationEffect.createWaveform(pattern, 0)
-                    vibratorManager?.vibrate(CombinedVibration.createParallel(effect))
-                } else {
-                    @Suppress("DEPRECATION")
-                    val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        vibrator?.vibrate(pattern, 0)
-                    }
-                }
-                isVibrating = true
-            }
+            // Vibration is completely disabled per user requirement to eliminate any vibration loop or stuck issue
         } catch (e: Exception) {
             Log.e(TAG, "Error starting ringtone", e)
         }
@@ -114,16 +92,17 @@ object SoundManager {
             ringtone?.stop()
             ringtone = null
 
+            // Forcefully cancel any ongoing vibration on all Android versions
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val vibratorManager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
                 vibratorManager?.cancel()
+                vibratorManager?.defaultVibrator?.cancel()
             }
             @Suppress("DEPRECATION")
             val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             vibrator?.cancel()
-            isVibrating = false
         } catch (e: Exception) {
-            Log.w(TAG, "Error stopping ringtone", e)
+            Log.w(TAG, "Error stopping ringtone/vibration", e)
         }
     }
 }

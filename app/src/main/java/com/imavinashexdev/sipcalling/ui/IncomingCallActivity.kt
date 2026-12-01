@@ -33,6 +33,7 @@ class IncomingCallActivity : AppCompatActivity() {
         binding.tvCallerName.text = PhoneNumberNormalizer.formatCallerDisplay(callerUri, callerName)
         binding.tvCallerUri.text = PhoneNumberNormalizer.normalizeSipUri(callerUri)
 
+        SipManager.silenceInternalRinging()
         SoundManager.startRingtoneAndVibration(this)
 
         setupButtons()
@@ -56,13 +57,11 @@ class IncomingCallActivity : AppCompatActivity() {
     private fun setupButtons() {
         binding.btnAccept.setOnClickListener {
             SoundManager.stopRingtoneAndVibration(this)
-            val accepted = SipManager.acceptCall()
-            if (accepted) {
-                val callIntent = Intent(this, CallActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
-                startActivity(callIntent)
+            SipManager.acceptCall()
+            val callIntent = Intent(this, CallActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
+            startActivity(callIntent)
             finish()
         }
 

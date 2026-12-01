@@ -31,6 +31,8 @@ class CallActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SoundManager.stopRingtoneAndVibration(this)
+
         binding = ActivityCallBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
