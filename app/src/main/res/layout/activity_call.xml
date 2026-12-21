@@ -13,11 +13,13 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="24dp"
+        android:layout_marginBottom="40dp"
         android:background="@drawable/bg_status_badge"
         android:gravity="center"
         android:orientation="horizontal"
         android:paddingHorizontal="14dp"
         android:paddingVertical="6dp"
+        app:layout_constraintBottom_toTopOf="@+id/avatarContainer"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
@@ -26,7 +28,7 @@
             android:id="@+id/tvCallSecurity"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="SIP VoIP Call"
+            android:text="SIP Phone VoIP Call"
             android:textColor="@color/primary"
             android:textSize="12sp"
             android:textStyle="bold" />
@@ -48,7 +50,7 @@
             android:layout_height="64dp"
             android:layout_gravity="center"
             android:src="@drawable/ic_person"
-            app:tint="@color/text_primary" />
+            app:tint="@color/status_registering" />
     </FrameLayout>
 
     <!-- Callee Name / Number -->

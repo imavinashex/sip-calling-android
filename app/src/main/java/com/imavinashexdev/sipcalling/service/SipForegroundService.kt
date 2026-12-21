@@ -38,7 +38,7 @@ class SipForegroundService : Service() {
         when (action) {
             ACTION_START_REGISTRATION -> {
                 val notification = buildRegistrationNotification(identity)
-                startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification)
+                startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification, includeMic = false)
             }
 
             ACTION_START_CALL -> {
@@ -51,7 +51,7 @@ class SipForegroundService : Service() {
                 cancelIncomingCallNotification(this)
                 if (SipManager.isAccountRegistered()) {
                     val notification = buildRegistrationNotification(SipManager.getRegisteredIdentity())
-                    startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification)
+                    startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification, includeMic = false)
                 } else {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -76,7 +76,7 @@ class SipForegroundService : Service() {
                 SipManager.terminateCall()
                 if (SipManager.isAccountRegistered()) {
                     val notification = buildRegistrationNotification(SipManager.getRegisteredIdentity())
-                    startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification)
+                    startForegroundCompat(REGISTRATION_NOTIFICATION_ID, notification, includeMic = false)
                 } else {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -87,13 +87,14 @@ class SipForegroundService : Service() {
         return START_STICKY
     }
 
-    private fun startForegroundCompat(id: Int, notification: Notification) {
+    private fun startForegroundCompat(id: Int, notification: Notification, includeMic: Boolean = true) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(
-                id,
-                notification,
+            val type = if (includeMic) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            }
+            startForeground(id, notification, type)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 id,

@@ -4,8 +4,15 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import com.imavinashexdev.sipcalling.data.CallLogRepository
 import com.imavinashexdev.sipcalling.model.*
 import com.imavinashexdev.sipcalling.service.SipForegroundService
@@ -45,6 +52,7 @@ object SipManager {
     private var currentAccount: SipAccount? = null
     private var isSpeakerphoneOn = false
     private var activeCall: Call? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     // Call history tracking
     private var trackingCallType: CallType = CallType.OUTGOING
@@ -73,11 +81,12 @@ object SipManager {
                 }
                 RegistrationState.Failed -> {
                     _registrationState.value = RegistrationStatus.Failed(message.ifEmpty { "Registration error" })
-                    stopForegroundService()
                 }
                 RegistrationState.Cleared, RegistrationState.None -> {
                     _registrationState.value = RegistrationStatus.Unregistered
-                    stopForegroundService()
+                    if (currentAccount == null) {
+                        stopForegroundService()
+                    }
                 }
             }
         }
@@ -137,9 +146,12 @@ object SipManager {
             // Keep UDP NAT mappings alive on Wi-Fi and mobile networks
             createdCore.isKeepAliveEnabled = true
             createdCore.isNetworkReachable = true
+            createdCore.isPushNotificationEnabled = false
 
             createdCore.start()
+            createdCore.enterForeground()
             core = createdCore
+            registerNetworkCallback(context.applicationContext)
 
             // Re-enforce silencing Linphone's internal ringtone & native ringing AFTER start()
             createdCore.ring = null
@@ -184,28 +196,31 @@ object SipManager {
             val factory = Factory.instance()
 
             // 1. Configure Authentication Info
+            val cleanHost = cleanSipHost(account.domain)
+            val cleanUser = account.username.trim()
             val authInfo = factory.createAuthInfo(
-                account.username,
+                cleanUser,
                 null,
                 account.password,
                 null,
                 null,
-                account.domain
+                cleanHost
             )
             c.addAuthInfo(authInfo)
 
             // 2. Configure Account Params
             val accountParams = c.createAccountParams()
-            val identity = factory.createAddress("sip:${account.username}@${account.domain}")
-            if (account.displayName.isNotBlank()) {
-                identity?.displayName = account.displayName
+            val identity = factory.createAddress("sip:user@$cleanHost")?.apply {
+                username = cleanUser
+                if (account.displayName.isNotBlank()) {
+                    displayName = account.displayName.trim()
+                }
             }
             accountParams.identityAddress = identity
 
             // 3. Configure Server Address with Port & Transport
             val transportParam = account.transport.name.lowercase()
-            val cleanDomain = if (account.domain.contains(":")) account.domain.substringBefore(":") else account.domain
-            val serverUri = "sip:$cleanDomain:${account.port};transport=$transportParam"
+            val serverUri = "sip:$cleanHost:${account.port};transport=$transportParam"
             val serverAddress = factory.createAddress(serverUri)
             accountParams.serverAddress = serverAddress
             accountParams.isRegisterEnabled = true
@@ -255,6 +270,22 @@ object SipManager {
         return if (state is RegistrationStatus.Registered) state.identity else "Registered"
     }
 
+    private fun cleanSipHost(rawDomain: String): String {
+        var host = rawDomain.trim()
+        if (host.startsWith("sips:", ignoreCase = true)) {
+            host = host.substring(5)
+        } else if (host.startsWith("sip:", ignoreCase = true)) {
+            host = host.substring(4)
+        }
+        if (host.contains("@")) {
+            host = host.substringAfter("@")
+        }
+        if (host.contains(":")) {
+            host = host.substringBefore(":")
+        }
+        return host.trim()
+    }
+
     /**
      * Initiates an outgoing audio VoIP call.
      */
@@ -281,9 +312,11 @@ object SipManager {
                 Factory.instance().createAddress(cleanDest)
             } else {
                 val account = currentAccount ?: appContext?.let { SipAccount.load(it) }
-                val domain = account?.domain.orEmpty()
-                if (domain.isNotEmpty()) {
-                    Factory.instance().createAddress("sip:$cleanDest@$domain")
+                val cleanHost = cleanSipHost(account?.domain.orEmpty())
+                if (cleanHost.isNotEmpty()) {
+                    Factory.instance().createAddress("sip:target@$cleanHost")?.apply {
+                        username = cleanDest
+                    }
                 } else {
                     Factory.instance().createAddress(cleanDest)
                 }
@@ -637,6 +670,16 @@ object SipManager {
             }
 
             Call.State.End, Call.State.Released, Call.State.Error -> {
+                if (state == Call.State.Error && message.isNotBlank()) {
+                    appContext?.let { ctx ->
+                        val vpnHint = if (isVpnActive(ctx)) {
+                            " (VPN active — exclude SIP Phone in VPN settings or try TCP)"
+                        } else ""
+                        Handler(Looper.getMainLooper()).post {
+                            Toast.makeText(ctx, "Call failed: $message$vpnHint", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
                 if (activeCall == call || (core?.callsNb ?: 0) == 0) {
                     activeCall = null
                 }
@@ -771,24 +814,70 @@ object SipManager {
     }
 
     /**
-     * Prepares Linphone sockets for background execution.
-     * CRITICAL: Never enter background if a call is in progress!
-     * Calling enterBackground() causes Liblinphone to suspend audio devices and microphone capture.
+     * Keeps Liblinphone sockets active in background (no push notifications configured,
+     * so we rely on SipForegroundService + keep-alives instead of enterBackground()).
      */
     fun onAppPause() {
         val c = core ?: return
-        if (c.callsNb > 0 || c.currentCall != null) {
-            Log.i(TAG, "Active call in progress (${c.callsNb} calls), skipping enterBackground to keep microphone alive")
-            return
-        }
         try {
-            c.enterBackground()
+            c.isKeepAliveEnabled = true
+            c.isNetworkReachable = true
         } catch (e: Exception) {
             Log.w(TAG, "Error in onAppPause", e)
         }
     }
 
+    private fun registerNetworkCallback(context: Context) {
+        if (networkCallback != null) return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                refreshNetworkReachability("onAvailable")
+            }
+
+            override fun onLost(network: Network) {
+                refreshNetworkReachability("onLost")
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                refreshNetworkReachability("onCapabilitiesChanged")
+            }
+        }
+        networkCallback = callback
+        try {
+            cm.registerDefaultNetworkCallback(callback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register network callback", e)
+        }
+    }
+
+    private fun refreshNetworkReachability(reason: String) {
+        val c = core ?: return
+        if (c.callsNb > 0 || c.currentCall != null) return
+        try {
+            c.isNetworkReachable = true
+            c.refreshRegisters()
+            Log.d(TAG, "Refreshed SIP registration after network change ($reason)")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to refresh registration on network change", e)
+        }
+    }
+
+    fun isVpnActive(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+
     fun destroy() {
+        networkCallback?.let { cb ->
+            try {
+                val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {}
+        }
+        networkCallback = null
         core?.removeListener(coreListener)
         core?.stop()
         core = null
